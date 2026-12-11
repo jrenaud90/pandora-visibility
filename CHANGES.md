@@ -4,8 +4,11 @@
     - When nothing is visible, criteria are given up least important first to choose the fallback roll.
 - New radiator keep-out `radiator_sun_min` (body +X to Sun, default off), `get_radiator_sun_angle`, and a `"radiator"` entry in `get_all_constraints`.
 - New `get_roll_table`: per-roll, per-timestep criterion results and boresight verdicts per keep-out, for callers such as the short-term scheduler.
+- **Behavior change**: the NIRDA trace is judged on the data reduction team's keep-out (`trace.keepout`) instead of the contamination threshold. It is stricter: often far fewer rolls pass. `trace_contamination_tol` is removed (passing it warns).
+    - Result fields `trace_score`, `trace_best_score` and `trace_best_roll_deg` replace `trace_min_contamination` and `trace_min_roll_deg`; `trace_contamination` stays as a diagnostic.
 - New result fields `radiator_sun_angle` and `roll_score`.
 - The roll search lives in the new module `roll.py`; the private `Visibility` roll methods are gone.
+- README and docs notebooks describe the new roll search; the failing-constraints plots in `target_visibility.ipynb` gain radiator and warning-only rows.
 
 # v2.1.0
 - **Behavior change**: `get_visibility(optimize_roll=True)` now rejects rolls where neighbor stars' NIRDA slitless traces contaminate the target's spectrum, on by default (`use_trace_sweep=True`). The rolls observing at least one timestep are ranked exactly as before (most timesteps, then mean solar power) and the first whose trace contamination is within `trace_contamination_tol` (default 1e-3) is held. When none is, the top-ranked roll is reported and nothing is visible. With `use_trace_sweep=False`, or a field with no neighbors, results are identical to v2.0.0.
