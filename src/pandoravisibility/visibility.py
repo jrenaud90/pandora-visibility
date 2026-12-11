@@ -238,6 +238,7 @@ class Visibility:
             self.tle = Satrec.twoline2rv(line1, line2)
         except Exception as e:
             raise ValueError(f"Invalid TLE data: {e}")
+        self._tle_lines = (line1, line2)
 
         # Validate units on any user-supplied angle parameters
         _angle_params = [
@@ -365,6 +366,8 @@ class Visibility:
         self._precompute_cache_time = None
         self._precompute_cache_key = None
         self._precompute_cache_value = None
+        # Precompute over a whole window; see precompute_window
+        self._window = None
 
     def __repr__(self) -> str:
         """Return a string representation of the TLE object for debugging."""
@@ -1080,6 +1083,135 @@ class Visibility:
             )
         return body_units
 
+    def precompute_window(self, start, stop, step=1 * u.min, *, like=None) -> None:
+        """Precompute the time-dependent quantities once over a whole window.
+
+        Every later call whose timesteps all lie inside the window reads it
+        instead of propagating the orbit and the ephemerides again: its
+        slice on the grid (within 1 ms), a cubic interpolation between grid
+        points (~1e-5 deg in direction at a one-minute step). A call with any
+        timestep outside the window is computed as before. Replaces any
+        earlier window.
+
+        Parameters
+        ----------
+        start, stop : astropy.time.Time
+            The window. ``stop`` is included when it falls on the grid.
+        step : Quantity, optional
+            Grid spacing (default 1 min).
+        like : Visibility, optional
+            Another instance whose window to share when it serves this one
+            unchanged: the same TLE, bodies, ``ephemeris_step``, step, and
+            a window covering ``start``..``stop``. Otherwise this one
+            computes its own.
+        """
+        _validate_time_quantity(step, "step")
+        step_s = float(step.to_value(u.s))
+        if step_s <= 0:
+            raise ValueError("step must be positive")
+        start, stop = Time(start), Time(stop)
+        n = int(np.floor((stop - start).to_value(u.s) / step_s + 1e-9)) + 1
+        if n < 1:
+            raise ValueError("stop must not be before start")
+        theirs = getattr(like, "_window", None)
+        if theirs is not None:
+            # Their grid holds every point of this one's
+            offset = (start - theirs["start"]).to_value(u.s) / theirs["step_s"]
+            if (
+                theirs["tle"] == self._tle_lines
+                and theirs["key"] == self._window_key()
+                and theirs["step_s"] == step_s
+                and abs(offset - round(offset)) * step_s <= 1e-3
+                and round(offset) >= 0
+                and round(offset) + n <= theirs["n"]
+            ):
+                self._window = theirs
+                return
+        times = start + np.arange(n) * step_s * u.s
+        self._window = {
+            "tle": self._tle_lines,
+            "key": self._window_key(),
+            "start": start,
+            "step_s": step_s,
+            "n": n,
+            "pre": self._compute_precompute(times),
+        }
+
+    def _window_key(self):
+        """What a window's precompute depends on besides the orbit."""
+        return (
+            bool(self.mars_min > 0 * u.deg),
+            bool(self.jupiter_min > 0 * u.deg),
+            (
+                None
+                if self.ephemeris_step is None
+                else float(self.ephemeris_step.to_value(u.s))
+            ),
+        )
+
+    def _from_window(self, time: Time):
+        """*time*'s precompute read from the window, or None when any of its
+        timesteps falls outside the window.
+
+        Timesteps on the grid (within 1 ms) read their slice. Others are
+        interpolated with a four-point cubic: at a one-minute step, the
+        spacecraft position to ~10 m and every direction to ~1e-5 deg.
+        """
+        window = self._window
+        if window is None or window["key"] != self._window_key() or time.ndim > 1:
+            return None
+        n = window["n"]
+        offset = (time - window["start"]).to_value(u.s) / window["step_s"]
+        if np.any(offset < -1e-3 / window["step_s"]) or np.any(
+            offset > n - 1 + 1e-3 / window["step_s"]
+        ):
+            return None
+        pre = window["pre"]
+        index = np.rint(offset)
+        if np.all(np.abs(offset - index) * window["step_s"] <= 1e-3):
+            index = index.astype(int)
+            return {
+                "observer_location": pre["observer_location"][index],
+                "body_units": {
+                    name: unit[:, index] for name, unit in pre["body_units"].items()
+                },
+                "zenith_unit": pre["zenith_unit"][:, index],
+                "limb_angle_rad": pre["limb_angle_rad"][index],
+            }
+        if n < 4:
+            return None
+
+        # Four-point Lagrange cubic on grid points base .. base + 3
+        base = np.clip(np.floor(offset).astype(int) - 1, 0, n - 4)
+        x = offset - base
+        weights = (
+            -(x - 1) * (x - 2) * (x - 3) / 6,
+            x * (x - 2) * (x - 3) / 2,
+            -x * (x - 1) * (x - 3) / 2,
+            x * (x - 1) * (x - 2) / 6,
+        )
+
+        def cubic(values):
+            return sum(w * values[..., base + k] for k, w in enumerate(weights))
+
+        def unit(values):
+            vec = cubic(values)
+            return vec / np.linalg.norm(vec, axis=0, keepdims=True)
+
+        if "itrs_xyz" not in window:
+            window["itrs_xyz"] = np.stack(
+                [c.to_value(u.m) for c in pre["observer_location"].geocentric]
+            )
+        itrs = cubic(window["itrs_xyz"])
+        return {
+            "observer_location": EarthLocation.from_geocentric(*itrs, unit=u.m),
+            "body_units": {
+                name: unit(values) for name, values in pre["body_units"].items()
+            },
+            "zenith_unit": unit(pre["zenith_unit"]),
+            "limb_angle_rad": cubic(pre["limb_angle_rad"]),
+        }
+
     def _precompute(self, time: Time) -> dict:
         """Precompute time-dependent quantities shared across targets.
 
@@ -1112,6 +1244,16 @@ class Visibility:
         ):
             return self._precompute_cache_value
 
+        pre = self._from_window(time)
+        if pre is None:
+            pre = self._compute_precompute(time)
+        self._precompute_cache_time = time
+        self._precompute_cache_key = cache_key
+        self._precompute_cache_value = pre
+        return pre
+
+    def _compute_precompute(self, time: Time) -> dict:
+        """The ``_precompute`` dict for *time*, computed afresh."""
         observer_location = self._get_observer_location(time)
 
         # Observer GCRS position → zenith direction + Earth limb angle
@@ -1147,9 +1289,6 @@ class Visibility:
             "zenith_unit": zenith_unit,
             "limb_angle_rad": limb_angle_rad,
         }
-        self._precompute_cache_time = time
-        self._precompute_cache_key = cache_key
-        self._precompute_cache_value = pre
         return pre
 
     def _visibility_one_target(
@@ -2021,6 +2160,7 @@ class Visibility:
         min_power_frac=None,
         weights=None,
         prune=True,
+        rolls=None,
     ):
         """Every candidate roll judged on every roll criterion at every timestep.
 
@@ -2042,6 +2182,9 @@ class Visibility:
             Stop measuring a roll once a "drop" criterion leaves it nothing
             visible (default). False measures every roll on every
             criterion.
+        rolls : Quantity, optional
+            The rolls to judge, in place of the ``roll_step`` sweep, e.g.
+            the one roll an observation flies. Not with ``roll_step``.
 
         Returns
         -------
@@ -2050,7 +2193,12 @@ class Visibility:
             score, the boresight verdict per keep-out, the tracker verdicts
             and solar power.
         """
+        if rolls is not None and roll_step is not None:
+            raise ValueError("Pass rolls or roll_step, not both")
         roll_degs = _roll_grid(roll_step, min_power_frac)
+        if rolls is not None:
+            _validate_angle(rolls, "rolls")
+            roll_degs = np.atleast_1d(rolls.to_value(u.deg)).astype(float) % 360
         if time.isscalar:
             time = Time([time])
         if weights is not None:

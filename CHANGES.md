@@ -4,6 +4,8 @@
     - When nothing is visible, criteria are given up least important first to choose the fallback roll.
 - New radiator keep-out `radiator_sun_min` (body +X to Sun, default off), `get_radiator_sun_angle`, and a `"radiator"` entry in `get_all_constraints`.
 - New `get_roll_table`: per-roll, per-timestep criterion results and boresight verdicts per keep-out, for callers such as the short-term scheduler.
+- `get_roll_table(rolls=...)` judges only the rolls given, e.g. the one an observation flies.
+- New `precompute_window(start, stop, step, like=None)`: the orbit and ephemerides are computed once over a window and every later call inside it reads its slice, or a cubic interpolation between grid points (~1e-5 deg); calls outside it compute as before; `like` shares another instance's window.
 - **Behavior change**: the NIRDA trace is judged on the data reduction team's keep-out (`trace.keepout`) instead of the contamination threshold. It is stricter: often far fewer rolls pass. `trace_contamination_tol` is removed (passing it warns).
     - Result fields `trace_score`, `trace_best_score` and `trace_best_roll_deg` replace `trace_min_contamination` and `trace_min_roll_deg`; `trace_contamination` stays as a diagnostic.
 - New result fields `radiator_sun_angle` and `roll_score`.

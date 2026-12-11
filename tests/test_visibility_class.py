@@ -3242,6 +3242,147 @@ class TestEphemerisStepAndCaching:
             np.testing.assert_allclose(y_all[i], y_one, atol=1e-14)
 
 
+class TestPrecomputeWindow:
+    """precompute_window: one precompute served to every call on its grid."""
+
+    line1 = "1 67395U 80229J   26057.99991898  .00000000  00000-0  37770-3 0    03"
+    line2 = "2 67395  97.8009  58.3973 0006599 121.8878 132.9207 14.87804761    04"
+    start = Time("2026-06-01T00:00:00")
+    coord = SkyCoord(79.17, 45.99, frame="icrs", unit="deg")
+
+    def _windowed(self, **kwargs):
+        vis = Visibility(self.line1, self.line2, use_trace_sweep=False, **kwargs)
+        vis.precompute_window(self.start, self.start + 600 * u.min)
+        return vis
+
+    @staticmethod
+    def _assert_same(pre, fresh):
+        np.testing.assert_allclose(pre["zenith_unit"], fresh["zenith_unit"])
+        np.testing.assert_allclose(pre["limb_angle_rad"], fresh["limb_angle_rad"])
+        assert pre["body_units"].keys() == fresh["body_units"].keys()
+        for name, unit in fresh["body_units"].items():
+            np.testing.assert_allclose(pre["body_units"][name], unit, atol=1e-9)
+        np.testing.assert_allclose(
+            pre["observer_location"].geocentric[0].value,
+            fresh["observer_location"].geocentric[0].value,
+        )
+
+    def test_a_slice_matches_a_fresh_precompute(self):
+        vis = self._windowed()
+        times = self.start + np.arange(100, 300) * u.min
+        served = vis._from_window(times)
+        assert served is not None
+        self._assert_same(served, vis._compute_precompute(times))
+
+    def test_a_scalar_time_on_the_grid_is_served(self):
+        vis = self._windowed()
+        time = self.start + 42 * u.min
+        served = vis._from_window(time)
+        assert served["zenith_unit"].shape == (3,)
+        self._assert_same(served, vis._compute_precompute(time))
+
+    def test_outside_the_window_is_computed(self):
+        vis = self._windowed()
+        for times in (
+            self.start + np.arange(590, 610) * u.min,
+            self.start - 1 * u.min,
+        ):
+            assert vis._from_window(times) is None
+            self._assert_same(vis._precompute(times), vis._compute_precompute(times))
+
+    def test_between_grid_points_is_interpolated(self):
+        vis = self._windowed()
+        times = self.start + (np.arange(500) * 1.137 + 0.37) * u.min
+        served = vis._from_window(times)
+        fresh = vis._compute_precompute(times)
+
+        def degrees(a, b):
+            cos = np.clip(np.sum(a * b, axis=0), -1, 1)
+            return np.degrees(np.arccos(cos)).max()
+
+        assert degrees(served["zenith_unit"], fresh["zenith_unit"]) < 1e-5
+        for name, unit in fresh["body_units"].items():
+            assert degrees(served["body_units"][name], unit) < 1e-5
+        np.testing.assert_allclose(
+            served["limb_angle_rad"], fresh["limb_angle_rad"], atol=1e-8
+        )
+        gap = [
+            (a - b).to_value(u.m)
+            for a, b in zip(
+                served["observer_location"].geocentric,
+                fresh["observer_location"].geocentric,
+            )
+        ]
+        assert np.linalg.norm(gap, axis=0).max() < 20
+
+    def test_results_do_not_change(self):
+        times = self.start + np.arange(50, 450) * u.min
+        plain = Visibility(self.line1, self.line2, use_trace_sweep=False)
+        windowed = self._windowed()
+        off_grid = times + 23 * u.s
+        for options in ({}, {"roll": 30 * u.deg}, {"optimize_roll": True}):
+            for when in (times, off_grid):
+                a = plain.get_visibility(self.coord, when, **options)
+                b = windowed.get_visibility(self.coord, when, **options)
+                np.testing.assert_array_equal(a["visible"], b["visible"])
+                np.testing.assert_allclose(a["roll_deg"], b["roll_deg"])
+
+    def test_a_like_model_shares_the_window(self):
+        first = self._windowed()
+        same = Visibility(self.line1, self.line2, earthlimb_min=70 * u.deg)
+        same.precompute_window(self.start, self.start + 300 * u.min, like=first)
+        assert same._window is first._window
+        # A stop between grid points, and a later start on the grid
+        between = Visibility(self.line1, self.line2)
+        between.precompute_window(
+            self.start + 60 * u.min, self.start + 599.5 * u.min, like=first
+        )
+        assert between._window is first._window
+
+        mars = Visibility(self.line1, self.line2, mars_min=10 * u.deg)
+        mars.precompute_window(self.start, self.start + 300 * u.min, like=first)
+        longer = Visibility(self.line1, self.line2)
+        longer.precompute_window(self.start, self.start + 900 * u.min, like=first)
+        for own in (mars, longer):
+            assert own._window is not None
+            assert own._window is not first._window
+
+    def test_a_window_set_after_mars_changes_is_not_used(self):
+        vis = self._windowed()
+        vis.mars_min = 10 * u.deg
+        assert vis._from_window(self.start + np.arange(5) * u.min) is None
+
+    def test_bad_steps_are_refused(self):
+        vis = Visibility(self.line1, self.line2)
+        with pytest.raises(TypeError):
+            vis.precompute_window(self.start, self.start + 10 * u.min, step=60)
+        with pytest.raises(ValueError):
+            vis.precompute_window(self.start, self.start + 10 * u.min, step=0 * u.s)
+
+
+class TestRollTableRolls:
+    """get_roll_table(rolls=...): a table over the rolls given."""
+
+    line1 = TestPrecomputeWindow.line1
+    line2 = TestPrecomputeWindow.line2
+    coord = TestPrecomputeWindow.coord
+    times = Time("2026-06-01T00:00:00") + np.arange(300) * u.min
+
+    def test_one_roll_matches_get_visibility_at_that_roll(self):
+        vis = Visibility(self.line1, self.line2, use_trace_sweep=False)
+        table = vis.get_roll_table(self.coord, self.times, rolls=[30, 390] * u.deg)
+        np.testing.assert_allclose(table.roll_degs, [30.0, 30.0])
+        fixed = vis.get_visibility(self.coord, self.times, roll=30 * u.deg)
+        np.testing.assert_array_equal(table.visible()[0], fixed["visible"])
+
+    def test_not_with_roll_step(self):
+        vis = Visibility(self.line1, self.line2, use_trace_sweep=False)
+        with pytest.raises(ValueError, match="not both"):
+            vis.get_roll_table(
+                self.coord, self.times, rolls=30 * u.deg, roll_step=1 * u.deg
+            )
+
+
 class TestConstraintApiConsistency:
     """The diagnostic API must agree with get_visibility, body for body."""
 
