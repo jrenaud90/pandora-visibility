@@ -6,7 +6,7 @@ from astropy.time import Time
 from sgp4.api import SGP4_ERRORS, Satrec
 
 from . import star_field, trace
-from .roll import best_roll
+from .roll import REACTIONS, best_roll, evaluate_rolls
 
 __all__ = ["Visibility"]
 
@@ -46,6 +46,20 @@ def _validate_angle(value, name):
         raise u.UnitsError(
             f"{name} must have angular units (e.g. u.deg), " f"got {value.unit}"
         )
+
+
+def _roll_grid(roll_step, min_power_frac):
+    """Candidate rolls in degrees for a roll search, after validating its options."""
+    if roll_step is None:
+        roll_step = 2 * u.deg
+    _validate_angle(roll_step, "roll_step")
+    if not roll_step.isscalar:
+        raise ValueError("roll_step must be a scalar Quantity")
+    if roll_step <= 0 * u.deg:
+        raise ValueError("roll_step must be positive")
+    if min_power_frac is not None and not 0 <= min_power_frac <= 1:
+        raise ValueError("min_power_frac must be between 0 and 1")
+    return np.arange(0, 360, roll_step.to(u.deg).value)
 
 
 def _validate_time_quantity(value, name):
@@ -134,6 +148,9 @@ class Visibility:
     # tracker alone constrains that tracker rather than being waived by the
     # unconstrained other one.
     ST_REQUIRED = 1
+    # Radiator keep-out: minimum angle between body +X, where the radiator
+    # sits, and the Sun (0 = disabled). Applies in sunlight and shadow alike.
+    RADIATOR_SUN_MIN = 0 * u.deg
     ROLL = None  # Spacecraft roll about boresight (None = Maximum solar power)
 
     # Ephemeris sampling. None evaluates the Sun/Moon exactly at every
@@ -147,6 +164,28 @@ class Visibility:
     TRACE_CONTAMINATION_TOL = 1.0e-3  # worst-channel contaminating / target flux
     NIRDA_ROI_X = 80  # NIRDA ROI columns (across the dispersion)
     NIRDA_ROI_Y = 256  # NIRDA ROI rows (along the dispersion)
+
+    # Roll search (see roll.py). Relative weights of the scored criteria in the
+    # composite score: power 20% above the star trackers, the trackers 20%
+    # above the trace, the trace 40% above the radiator. The trackers are
+    # pass/fail, so their weight is 0.
+    ROLL_WEIGHTS = {
+        "power": 1.2 * 1.2 * 1.4,
+        "star_tracker": 0.0,
+        "trace": 1.4,
+        "radiator": 1.0,
+    }
+    # What failing each criterion does: "drop" makes the failing timesteps not
+    # visible; "warn" and "ignore" only lower the score.
+    ROLL_REACTIONS = {
+        "power": "drop",
+        "star_tracker": "drop",
+        "trace": "drop",
+        "radiator": "drop",
+    }
+    # Rolls within this fraction of the longest visible duration compete on
+    # their composite score.
+    ROLL_DURATION_TOLERANCE = 0.01
 
     def __init__(self, line1: str, line2: str, **custom_limits):
         """
@@ -176,6 +215,19 @@ class Visibility:
             an ``nirda_roi_x`` x ``nirda_roi_y`` ROI (default 80 x 256). The
             neighbors come from the local gaiaoffline Gaia DR3 database,
             which must be installed; see ``trace.py``.
+
+            ``radiator_sun_min`` (default 0 deg, off) is the minimum angle
+            between body +X, where the radiator sits, and the Sun.
+
+            ``roll_weights`` and ``roll_reactions`` are dicts, keyed by
+            criterion ("power", "star_tracker", "trace", "radiator"),
+            overriding ``ROLL_WEIGHTS`` and ``ROLL_REACTIONS`` entry by
+            entry. A reaction of "drop" (the default for all four) makes a
+            failing timestep not visible; "warn" or "ignore" leaves
+            visibility alone and only lowers the roll's score.
+            ``roll_duration_tolerance`` (default 0.01) is the fraction of the
+            longest visible duration within which rolls compete on their
+            score. See ``roll.py``.
         """
         # Validate TLE lines
         if not line1 or not line2:
@@ -201,6 +253,7 @@ class Visibility:
             "st_earthlimb_min",
             "st1_earthlimb_min",
             "st2_earthlimb_min",
+            "radiator_sun_min",
             "roll",
         ]
         for key in _angle_params:
@@ -248,6 +301,35 @@ class Visibility:
         self.st_required = custom_limits.get("st_required", self.ST_REQUIRED)
         if self.st_required not in (0, 1, 2):
             raise ValueError(f"st_required must be 0, 1, or 2, got {self.st_required}")
+        self.radiator_sun_min = custom_limits.get(
+            "radiator_sun_min", self.RADIATOR_SUN_MIN
+        )
+        if self.radiator_sun_min is None:
+            self.radiator_sun_min = 0 * u.deg
+
+        # Roll search criteria (see roll.py)
+        self.roll_weights = {
+            **self.ROLL_WEIGHTS,
+            **(custom_limits.get("roll_weights") or {}),
+        }
+        self.roll_reactions = {
+            **self.ROLL_REACTIONS,
+            **(custom_limits.get("roll_reactions") or {}),
+        }
+        for name, reaction in self.roll_reactions.items():
+            if reaction not in REACTIONS:
+                raise ValueError(
+                    f"roll_reactions[{name!r}] must be one of {REACTIONS}, "
+                    f"got {reaction!r}"
+                )
+        self.roll_duration_tolerance = float(
+            custom_limits.get("roll_duration_tolerance", self.ROLL_DURATION_TOLERANCE)
+        )
+        if not 0 <= self.roll_duration_tolerance < 1:
+            raise ValueError(
+                "roll_duration_tolerance must be in [0, 1), "
+                f"got {self.roll_duration_tolerance}"
+            )
 
         # Spacecraft roll angle about boresight (None = Sun-constrained)
         self.roll = custom_limits.get("roll", self.ROLL)
@@ -347,6 +429,8 @@ class Visibility:
                 constraints.append(f"st2_limb≥{st2_lim:.0f}")
         if self._st_constraint_active:
             constraints.append(f"st_req={self.st_required}")
+        if self.radiator_sun_min > 0 * u.deg:
+            constraints.append(f"radiator_sun≥{self.radiator_sun_min:.0f}")
         if self.roll is not None:
             constraints.append(f"roll={self.roll:.1f}")
 
@@ -1111,6 +1195,7 @@ class Visibility:
             # One chosen roll, reported per timestep like every other field.
             for key in (
                 "roll_deg",
+                "roll_score",
                 "trace_contamination",
                 "trace_ok",
                 "trace_min_contamination",
@@ -1119,18 +1204,29 @@ class Visibility:
                 result[key] = np.full(n_time, result[key])
             return result
 
-        boresight = self._boresight_ok(
-            tgt_b,
-            pre["body_units"],
-            pre["zenith_unit"],
-            pre["limb_angle_rad"],
+        boresight = np.logical_and.reduce(
+            list(
+                self._boresight_checks(
+                    tgt_b, pre["body_units"], pre["zenith_unit"], pre["limb_angle_rad"]
+                ).values()
+            )
         )
         sun_vec = pre["body_units"]["sun"]
+        # effective_roll is already resolved against the instance roll by
+        # get_visibility, so it is used as given here.
+        x_payload, y_payload, _, degenerate = self._payload_axes(
+            tgt_unit, time, effective_roll, sun_vec
+        )
+        with np.errstate(invalid="ignore"):
+            radiator_angle = np.rad2deg(
+                np.arccos(np.clip(np.sum(x_payload * sun_vec, axis=0), -1.0, 1.0))
+            )
+        radiator_angle = np.where(degenerate, np.nan, radiator_angle)
 
         if self._st_constraint_active:
             # The same separations the breakdown reports, reduced the same
             # way _get_st_constraint_fast reduces them.
-            separations, degenerate, y_payload = self._st_tracker_separations(
+            separations, _, _ = self._st_tracker_separations(
                 tgt_unit,
                 time,
                 pre,
@@ -1143,20 +1239,26 @@ class Visibility:
                     for _, limit, key in self._st_checks_for(tracker):
                         ok = ok & (separations[tracker][key] >= limit.to(u.deg).value)
                 tracker_ok.append(ok)
-            visible = boresight & self._combine_tracker_results(*tracker_ok)
+            visible = boresight.copy()
+            if self.roll_reactions["star_tracker"] == "drop":
+                visible &= self._combine_tracker_results(*tracker_ok)
             passing = sum(
                 tracker_ok[tracker - 1].astype(int)
                 for tracker in self._trackers_with_checks()
             )
             n_st_pass = np.where(visible, passing, 0)
         else:
-            # effective_roll is already resolved against the instance roll
-            # by get_visibility, so it is used as given here.
-            _, y_payload, _, degenerate = self._payload_axes(
-                tgt_unit, time, effective_roll, sun_vec
-            )
             visible = boresight.copy()
             n_st_pass = np.zeros(n_time, dtype=int)
+        if (
+            self.radiator_sun_min > 0 * u.deg
+            and self.roll_reactions["radiator"] == "drop"
+        ):
+            # NaN (undefined attitude) compares False, so is not visible
+            with np.errstate(invalid="ignore"):
+                radiator_ok = radiator_angle >= self.radiator_sun_min.to(u.deg).value
+            n_st_pass = np.where(radiator_ok, n_st_pass, 0)
+            visible &= radiator_ok
 
         # Solar array power at the attitude in effect. The Sun-constrained
         # default has the panels square to the Sun, so it is exactly 1
@@ -1182,7 +1284,10 @@ class Visibility:
             "boresight_visible": boresight,
             "n_st_pass": n_st_pass,
             "solar_power_frac": np.where(visible, power, np.nan),
-            # The trace check only runs in the optimize_roll search
+            "radiator_sun_angle": radiator_angle,
+            # The roll score and the trace check belong to the optimize_roll
+            # search
+            "roll_score": np.full(n_time, np.nan),
             "trace_contamination": np.full(n_time, np.nan),
             "trace_ok": np.ones(n_time, dtype=bool),
             "trace_min_contamination": np.full(n_time, np.nan),
@@ -1445,22 +1550,22 @@ class Visibility:
           An instance ``roll`` set at construction takes its place.
         * ``roll=<Quantity>``: that fixed roll about the boresight, one
           scalar angle or one angle per timestep.
-        * ``optimize_roll=True``: sweep ``roll_step``-spaced rolls and
-          hold the single one that observes the most timesteps, meaning
-          the boresight keep-outs and the star trackers pass together;
-          ties go to the highest mean solar power. When no roll observes
-          a single timestep, or the tracker keep-outs are switched off,
-          the roll best for the trackers alone and then the best-lit
-          roll are chosen in turn, so the attitude is always defined;
+        * ``optimize_roll=True``: sweep ``roll_step``-spaced rolls, judge
+          each on solar power, the star trackers, the NIRDA trace (with
+          ``use_trace_sweep``; a target without a Gaia star skips it with
+          a warning) and the radiator (with ``radiator_sun_min``), and
+          hold the single roll observing the most timesteps, within
+          ``roll_duration_tolerance``, that scores best (``roll.py``,
+          ``get_roll_table``). A timestep is observed where the boresight
+          keep-outs and every criterion whose ``roll_reactions`` entry is
+          "drop" pass. When no roll observes a single timestep, criteria
+          are given up least important first until some roll would, and
+          that roll is held, so the attitude is always defined;
           ``n_visible`` says whether it observes anything.
 
-          With the instance's ``use_trace_sweep`` on (the default), the
-          rolls observing at least one timestep are ranked as above and
-          the first whose NIRDA trace contamination (``trace.py``) is
-          within ``trace_contamination_tol`` is held instead. If none is,
-          the top-ranked roll is reported and nothing is visible
-          (``trace_ok`` False). A target without a Gaia star skips the
-          check with a warning.
+          With a fixed or Sun-constrained attitude the star trackers and
+          the radiator still apply per their reactions; power and the
+          trace belong to the search.
 
         The chosen roll is optimized over exactly the timesteps given:
         adding, removing or thinning timesteps can change it, and with it
@@ -1487,12 +1592,11 @@ class Visibility:
             Roll sweep resolution (default 2 deg). Only valid with
             ``optimize_roll=True``.
         min_power_frac : float, optional
-            Rolls whose mean solar power over the timesteps falls below
-            this are not searched. None (default) applies no floor; a
-            floor no roll reaches is ignored rather than leaving the
-            attitude undefined. Only valid with ``optimize_roll=True``.
+            Floor on a roll's mean solar power over the timesteps; a roll
+            below it fails the power criterion. None (default) applies no
+            floor. Only valid with ``optimize_roll=True``.
         weights : array-like, optional
-            Weight of each timestep in the roll search count, default 1
+            Weight of each timestep in the roll search duration, default 1
             everywhere. Integer weights keep the count exact, so one
             group of timesteps can be ranked strictly above another by
             giving it a weight larger than the other group's total. Only
@@ -1526,6 +1630,15 @@ class Visibility:
                 (a Sun-aligned target under the Sun-constrained attitude,
                 or a NaN entry in a per-timestep roll). The
                 Sun-constrained attitude gives exactly 1 by construction.
+            radiator_sun_angle : float or np.ndarray
+                Angle between body +X (the radiator) and the Sun at the
+                attitude in effect, in degrees, at every timestep whether
+                visible or not. NaN where the attitude is undefined. The
+                Sun-constrained attitude always gives at least 90.
+            roll_score : float or np.ndarray
+                Composite score of the held roll averaged over its visible
+                timesteps (``roll.select_roll``). NaN without
+                ``optimize_roll`` or with nothing visible.
             trace_contamination : float or np.ndarray
                 Robust worst-channel NIRDA trace contamination
                 (contaminating / target flux) at the reported roll. NaN
@@ -1562,18 +1675,7 @@ class Visibility:
                 "search, so they require optimize_roll=True"
             )
 
-        roll_degs = None
-        if optimize_roll:
-            if roll_step is None:
-                roll_step = 2 * u.deg
-            _validate_angle(roll_step, "roll_step")
-            if not roll_step.isscalar:
-                raise ValueError("roll_step must be a scalar Quantity")
-            if roll_step <= 0 * u.deg:
-                raise ValueError("roll_step must be positive")
-            if min_power_frac is not None and not 0 <= min_power_frac <= 1:
-                raise ValueError("min_power_frac must be between 0 and 1")
-            roll_degs = np.arange(0, 360, roll_step.to(u.deg).value)
+        roll_degs = _roll_grid(roll_step, min_power_frac) if optimize_roll else None
 
         # Resolve effective roll without mutating instance state
         if roll is not None:
@@ -1624,6 +1726,8 @@ class Visibility:
                 "roll_deg",
                 "n_st_pass",
                 "solar_power_frac",
+                "radiator_sun_angle",
+                "roll_score",
                 "trace_contamination",
                 "trace_ok",
                 "trace_min_contamination",
@@ -1657,6 +1761,8 @@ class Visibility:
                 "n_visible": result["n_visible"],
                 "n_st_pass": int(result["n_st_pass"][0]),
                 "solar_power_frac": float(result["solar_power_frac"][0]),
+                "radiator_sun_angle": float(result["radiator_sun_angle"][0]),
+                "roll_score": float(result["roll_score"][0]),
                 "trace_contamination": float(result["trace_contamination"][0]),
                 "trace_ok": bool(result["trace_ok"][0]),
                 "trace_min_contamination": float(result["trace_min_contamination"][0]),
@@ -1848,12 +1954,12 @@ class Visibility:
         sin_r = np.sin(roll_rads)[:, np.newaxis]
         return (cos_r * x_ref + sin_r * y_ref, -sin_r * x_ref + cos_r * y_ref)
 
-    def _boresight_ok(self, target_b, body_units, zenith_unit, limb_angle_rad):
-        """Boresight keep-out verdict over a set of samples.
+    def _boresight_checks(self, target_b, body_units, zenith_unit, limb_angle_rad):
+        """Boresight keep-out verdicts over a set of samples, one per keep-out.
 
-        Where the boresight visibility is checked during a roll
-        search, so the sweep and the direct evaluation can never disagree
-        about which samples a roll could be used at.
+        Where the boresight visibility is checked, for a roll search and a
+        direct evaluation alike, so the two can never disagree about which
+        samples a roll could be used at.
 
         Parameters
         ----------
@@ -1869,45 +1975,95 @@ class Visibility:
 
         Returns
         -------
-        np.ndarray
-            (N,) boolean, True where every active boresight keep-out passes.
+        dict
+            Keep-out name ("moon", "sun", "earthlimb", and "mars" or
+            "jupiter" when active) to an (N,) bool array, True where it
+            passes.
         """
-        ### BORESIGHT-MOON KEEPOUT
-        ok = (
-            self._fast_sep_deg(body_units["moon"], target_b)
-            >= self.moon_min.to(u.deg).value
+        checks = {
+            "moon": self._fast_sep_deg(body_units["moon"], target_b)
+            >= self.moon_min.to(u.deg).value,
+            "sun": self._fast_sep_deg(body_units["sun"], target_b)
+            >= self.sun_min.to(u.deg).value,
+            "earthlimb": self._fast_limb_deg(target_b, zenith_unit, limb_angle_rad)
+            >= self._effective_earthlimb_min_deg(
+                target_b, zenith_unit, body_units["sun"], limb_angle_rad=limb_angle_rad
+            ),
+        }
+        for body in ("mars", "jupiter"):
+            limit = getattr(self, f"{body}_min")
+            if limit > 0 * u.deg:
+                checks[body] = (
+                    self._fast_sep_deg(body_units[body], target_b)
+                    >= limit.to(u.deg).value
+                )
+        n_samples = zenith_unit.shape[1] if zenith_unit.ndim > 1 else 1
+        return {
+            name: np.broadcast_to(np.asarray(ok).ravel(), (n_samples,)).copy()
+            for name, ok in checks.items()
+        }
+
+    def get_roll_table(
+        self,
+        target_coord: SkyCoord,
+        time: Time,
+        *,
+        roll_step=None,
+        min_power_frac=None,
+        weights=None,
+        prune=True,
+    ):
+        """Every candidate roll judged on every roll criterion at every timestep.
+
+        The statistics behind ``get_visibility(optimize_roll=True)``, for a
+        caller that decides visibility from more than one call, such as the
+        short-term scheduler with its gap tolerances. Pass the table to
+        ``roll.select_roll``, optionally with an edited ``table.visible()``,
+        to choose a roll.
+
+        Parameters
+        ----------
+        target_coord : SkyCoord
+            One target coordinate (+Z boresight).
+        time : astropy.time.Time
+            Array of timesteps the roll is held over.
+        roll_step, min_power_frac, weights
+            As for ``get_visibility``.
+        prune : bool, optional
+            Stop measuring a roll once a "drop" criterion leaves it nothing
+            visible (default). False measures every roll on every
+            criterion.
+
+        Returns
+        -------
+        roll.RollTable
+            Per roll and timestep: each criterion's metric, verdict and
+            score, the boresight verdict per keep-out, the tracker verdicts
+            and solar power.
+        """
+        roll_degs = _roll_grid(roll_step, min_power_frac)
+        if time.isscalar:
+            time = Time([time])
+        if weights is not None:
+            weights = np.asarray(weights)
+            if weights.shape != (len(time),):
+                raise ValueError("weights must have one entry per timestep")
+        pre = self._precompute(time)
+        target_b = self._target_unit(target_coord, time)
+        trace_field = (
+            self._trace_field(target_coord, time) if self.use_trace_sweep else None
         )
-
-        ### BORESIGHT-SUN KEEPOUT
-        ok &= (
-            self._fast_sep_deg(body_units["sun"], target_b)
-            >= self.sun_min.to(u.deg).value
+        return evaluate_rolls(
+            self,
+            target_b[:, 0].copy(),
+            pre,
+            roll_degs,
+            target_b=target_b,
+            trace_field=trace_field,
+            min_power_frac=min_power_frac,
+            weights=weights,
+            prune=prune,
         )
-
-        ### BORESIGHT-EARTHLIMB KEEPOUT
-        ok &= self._fast_limb_deg(
-            target_b, zenith_unit, limb_angle_rad
-        ) >= self._effective_earthlimb_min_deg(
-            target_b,
-            zenith_unit,
-            body_units["sun"],
-            limb_angle_rad=limb_angle_rad,
-        )
-
-        ### BORESIGHT-MARS KEEPOUT
-        if self.mars_min > 0 * u.deg:
-            ok &= (
-                self._fast_sep_deg(body_units["mars"], target_b)
-                >= self.mars_min.to(u.deg).value
-            )
-
-        ### BORESIGHT-JUPITER KEEPOUT
-        if self.jupiter_min > 0 * u.deg:
-            ok &= (
-                self._fast_sep_deg(body_units["jupiter"], target_b)
-                >= self.jupiter_min.to(u.deg).value
-            )
-        return np.asarray(ok).ravel()
 
     def get_star_tracker_angles(
         self, target_coord: SkyCoord, time: Time, tracker: int = 1
@@ -2334,8 +2490,8 @@ class Visibility:
             Observation time(s), scalar or array.
         roll : Quantity, optional
             Roll angle about the boresight for this call only, forwarded to
-            the star tracker check. Only the star tracker constraint
-            depends on it; the boresight ones do not.  Pass the
+            the star tracker and radiator checks. Only those two depend on
+            it; the boresight ones do not.  Pass the
             ``roll_deg`` array from a ``get_visibility(...,
             optimize_roll=True)`` result (as degrees) to explain that
             run, since the default Sun-constrained attitude is not the
@@ -2368,7 +2524,54 @@ class Visibility:
                 target_coord, time, pre=pre, roll=roll
             )
 
+        if self.radiator_sun_min > 0 * u.deg:
+            angle = self.get_radiator_sun_angle(target_coord, time, pre=pre, roll=roll)
+            with np.errstate(invalid="ignore"):
+                constraints["radiator"] = angle >= self.radiator_sun_min.to(u.deg).value
+
         return constraints
+
+    def get_radiator_sun_angle(
+        self, target_coord: SkyCoord, time: Time, pre: dict = None, roll=None
+    ):
+        """Angle between body +X, where the radiator sits, and the Sun.
+
+        Parameters
+        ----------
+        target_coord : SkyCoord
+            The science target coordinate (+Z boresight).
+        time : Time
+            Observation time(s), scalar or array.
+        pre : dict, optional
+            Precomputed time-dependent data from ``_precompute``.
+        roll : Quantity, optional
+            Roll angle about the boresight for this call only, scalar or one
+            angle per timestep. ``None`` keeps the instance value, which
+            itself defaults to the Sun-constrained attitude (always at least
+            90 deg).
+
+        Returns
+        -------
+        float or np.ndarray
+            Angle in degrees, NaN where the attitude is undefined.
+        """
+        if roll is not None:
+            _validate_angle(roll, "roll")
+            effective_roll = roll.to(u.deg)
+        else:
+            effective_roll = self.roll
+        if pre is None:
+            pre = self._precompute(time)
+        target_unit = self._target_unit(target_coord, time)
+        if not time.isscalar:
+            target_unit = target_unit[:, 0].copy()
+        sun_vec = pre["body_units"]["sun"]
+        x_payload, _, _, degenerate = self._payload_axes(
+            target_unit, time, effective_roll, sun_vec
+        )
+        cos_sx = np.clip(np.sum(x_payload * sun_vec, axis=0), -1.0, 1.0)
+        angle = np.where(degenerate, np.nan, np.rad2deg(np.arccos(cos_sx)))
+        return float(angle) if time.isscalar else angle
 
     def get_separations(self, target_coord: SkyCoord, time: Time) -> dict:
         """Get actual separation angles from all bodies."""
@@ -2436,8 +2639,8 @@ class Visibility:
         ]
 
         for body in constraints:
-            if body == "star_tracker":
-                continue  # handled in dedicated section below
+            if body in ("star_tracker", "radiator"):
+                continue  # handled in dedicated sections below
             status = "PASS" if constraints[body] else "FAIL"
             status_symbol = "✓" if constraints[body] else "✗"
             actual_sep = separations[body]
@@ -2542,6 +2745,17 @@ class Visibility:
             st_sym = "✓" if st_combined else "✗"
             st_stat = "PASS" if st_combined else "FAIL"
             lines.append(f"  {'Result':<9}{st_sym} {st_stat}")
+
+        if "radiator" in constraints:
+            lines.append("-" * 60)
+            radiator_pass = bool(constraints["radiator"])
+            angle = self.get_radiator_sun_angle(target_coord, time)
+            shown = "  undefined" if np.isnan(angle) else f"{angle * u.deg:>6.1f}"
+            lines.append(
+                f"{'Radiator':<10} {'✓' if radiator_pass else '✗'} "
+                f"{'PASS' if radiator_pass else 'FAIL':<4} "
+                f"(+X to Sun req: {self.radiator_sun_min:>6.1f}, actual: {shown})"
+            )
 
         overall_status = (
             "VISIBLE"
