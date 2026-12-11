@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 from astropy import units as u
 from astropy.constants import R_earth
@@ -158,10 +160,9 @@ class Visibility:
     # and interpolates, which is much faster (see _precompute).
     EPHEMERIS_STEP = None
 
-    # NIRDA trace contamination check in the optimize_roll search. The model's
-    # other settings are module constants in trace.py and star_field.py.
+    # NIRDA trace keep-out in the optimize_roll search. Its limits are module
+    # constants in trace.py, the star field's in star_field.py.
     USE_TRACE_SWEEP = True
-    TRACE_CONTAMINATION_TOL = 1.0e-3  # worst-channel contaminating / target flux
     NIRDA_ROI_X = 80  # NIRDA ROI columns (across the dispersion)
     NIRDA_ROI_Y = 256  # NIRDA ROI rows (along the dispersion)
 
@@ -208,13 +209,13 @@ class Visibility:
             interpolated.  ``None`` (the default) evaluates them exactly at
             every timestep.
 
-            ``use_trace_sweep`` (default True) makes the
-            ``optimize_roll=True`` search reject rolls where neighbor stars'
-            NIRDA traces put more than ``trace_contamination_tol`` (default
-            1e-3) of the target's flux into its extraction aperture, within
-            an ``nirda_roi_x`` x ``nirda_roi_y`` ROI (default 80 x 256). The
-            neighbors come from the local gaiaoffline Gaia DR3 database,
-            which must be installed; see ``trace.py``.
+            ``use_trace_sweep`` (default True) judges rolls in the
+            ``optimize_roll=True`` search on the NIRDA trace keep-out: how
+            close neighbor stars' traces land to the target's on the
+            detector, within an ``nirda_roi_x`` x ``nirda_roi_y`` ROI
+            (default 80 x 256). The neighbors come from the local
+            gaiaoffline Gaia DR3 database, which must be installed; see
+            ``trace.keepout``.
 
             ``radiator_sun_min`` (default 0 deg, off) is the minimum angle
             between body +X, where the radiator sits, and the Sun.
@@ -341,17 +342,15 @@ class Visibility:
         if self.ephemeris_step is not None:
             _validate_time_quantity(self.ephemeris_step, "ephemeris_step")
 
-        # NIRDA trace contamination check (see trace.py)
+        # NIRDA trace keep-out (see trace.py)
         self.use_trace_sweep = bool(
             custom_limits.get("use_trace_sweep", self.USE_TRACE_SWEEP)
         )
-        self.trace_contamination_tol = float(
-            custom_limits.get("trace_contamination_tol", self.TRACE_CONTAMINATION_TOL)
-        )
-        if not self.trace_contamination_tol > 0:
-            raise ValueError(
-                "trace_contamination_tol must be positive, "
-                f"got {self.trace_contamination_tol}"
+        if custom_limits.get("trace_contamination_tol") is not None:
+            warnings.warn(
+                "trace_contamination_tol is no longer used: the roll search "
+                "judges the NIRDA trace on the keep-out in trace.keepout.",
+                stacklevel=2,
             )
         self.nirda_roi_x = int(custom_limits.get("nirda_roi_x", self.NIRDA_ROI_X))
         self.nirda_roi_y = int(custom_limits.get("nirda_roi_y", self.NIRDA_ROI_Y))
@@ -1196,10 +1195,11 @@ class Visibility:
             for key in (
                 "roll_deg",
                 "roll_score",
-                "trace_contamination",
+                "trace_score",
                 "trace_ok",
-                "trace_min_contamination",
-                "trace_min_roll_deg",
+                "trace_contamination",
+                "trace_best_score",
+                "trace_best_roll_deg",
             ):
                 result[key] = np.full(n_time, result[key])
             return result
@@ -1288,10 +1288,11 @@ class Visibility:
             # The roll score and the trace check belong to the optimize_roll
             # search
             "roll_score": np.full(n_time, np.nan),
-            "trace_contamination": np.full(n_time, np.nan),
+            "trace_score": np.full(n_time, np.nan),
             "trace_ok": np.ones(n_time, dtype=bool),
-            "trace_min_contamination": np.full(n_time, np.nan),
-            "trace_min_roll_deg": np.full(n_time, np.nan),
+            "trace_contamination": np.full(n_time, np.nan),
+            "trace_best_score": np.full(n_time, np.nan),
+            "trace_best_roll_deg": np.full(n_time, np.nan),
         }
 
     def _trace_field(self, target_coord: SkyCoord, time: Time):
@@ -1639,17 +1640,23 @@ class Visibility:
                 Composite score of the held roll averaged over its visible
                 timesteps (``roll.select_roll``). NaN without
                 ``optimize_roll`` or with nothing visible.
-            trace_contamination : float or np.ndarray
-                Robust worst-channel NIRDA trace contamination
-                (contaminating / target flux) at the reported roll. NaN
-                where the trace check did not run: no ``optimize_roll``,
-                ``use_trace_sweep`` off, or no Gaia star at the target.
+            trace_score : float or np.ndarray
+                NIRDA trace keep-out score (``trace.keepout``) of the
+                reported roll, 0 to 1. NaN where the trace check did not
+                run: no ``optimize_roll``, ``use_trace_sweep`` off, or no
+                Gaia star at the target.
             trace_ok : bool or np.ndarray
-                False where the reported roll fails the trace check, which
-                then makes every timestep not visible. True where the check
-                passed or did not run.
-            trace_min_contamination, trace_min_roll_deg : float or np.ndarray
-                The lowest trace contamination over every swept roll, and
+                False where the reported roll has a neighbor inside its
+                trace keep-out; with the trace reaction "drop" every
+                timestep is then not visible. True where the check passed
+                or did not run.
+            trace_contamination : float or np.ndarray
+                Robust worst-channel trace contamination (contaminating /
+                target flux, ``trace.robust_contamination``) at the
+                reported roll, for diagnostics; it does not affect the
+                roll. NaN where the check did not run.
+            trace_best_score, trace_best_roll_deg : float or np.ndarray
+                The best trace score over the rolls it was measured at, and
                 the roll in [-180, 180] that reaches it, whether or not that
                 roll observes anything. NaN where the check did not run.
 
@@ -1728,10 +1735,11 @@ class Visibility:
                 "solar_power_frac",
                 "radiator_sun_angle",
                 "roll_score",
-                "trace_contamination",
+                "trace_score",
                 "trace_ok",
-                "trace_min_contamination",
-                "trace_min_roll_deg",
+                "trace_contamination",
+                "trace_best_score",
+                "trace_best_roll_deg",
             )
             result = {
                 key: np.stack([r[key] for r in per_target]) for key in per_timestep_keys
@@ -1763,10 +1771,11 @@ class Visibility:
                 "solar_power_frac": float(result["solar_power_frac"][0]),
                 "radiator_sun_angle": float(result["radiator_sun_angle"][0]),
                 "roll_score": float(result["roll_score"][0]),
-                "trace_contamination": float(result["trace_contamination"][0]),
+                "trace_score": float(result["trace_score"][0]),
                 "trace_ok": bool(result["trace_ok"][0]),
-                "trace_min_contamination": float(result["trace_min_contamination"][0]),
-                "trace_min_roll_deg": float(result["trace_min_roll_deg"][0]),
+                "trace_contamination": float(result["trace_contamination"][0]),
+                "trace_best_score": float(result["trace_best_score"][0]),
+                "trace_best_roll_deg": float(result["trace_best_roll_deg"][0]),
             }
         return result
 

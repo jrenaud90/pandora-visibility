@@ -1347,10 +1347,11 @@ class TestMergedResultDict:
             "solar_power_frac",
             "radiator_sun_angle",
             "roll_score",
-            "trace_contamination",
+            "trace_score",
             "trace_ok",
-            "trace_min_contamination",
-            "trace_min_roll_deg",
+            "trace_contamination",
+            "trace_best_score",
+            "trace_best_roll_deg",
         }
         assert np.all(np.isnan(result["roll_deg"]))
         # The trace check only runs in the optimize_roll search
@@ -1476,10 +1477,11 @@ class TestOptimizeRoll:
             "solar_power_frac",
             "radiator_sun_angle",
             "roll_score",
-            "trace_contamination",
+            "trace_score",
             "trace_ok",
-            "trace_min_contamination",
-            "trace_min_roll_deg",
+            "trace_contamination",
+            "trace_best_score",
+            "trace_best_roll_deg",
         }
         assert isinstance(result["visible"], bool)
         assert isinstance(result["boresight_visible"], bool)

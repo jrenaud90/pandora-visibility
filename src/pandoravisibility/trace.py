@@ -1,4 +1,4 @@
-"""NIRDA trace contamination as a function of spacecraft roll.
+"""NIRDA trace keep-out and contamination as a function of spacecraft roll.
 
 NIRDA is a slitless prism, so every star in the field makes a trace of the
 same length and orientation on the detector. The spacecraft holds the target
@@ -17,7 +17,12 @@ light inside the aperture. The score of a roll is the worst row, max_r c(r),
 taken over every roll within ``ROLL_UNCERTAINTY`` of it (``robust_contamination``),
 so a roll only scores well if a small roll error cannot spoil it.
 
-The model and every constant below come from the "NIRDA trace contamination
+The roll search does not threshold the contamination. It uses ``keepout``,
+the data reduction team's rule on where a neighbor may sit relative to the
+target on the detector (see the keep-out constants below), and keeps the
+contamination model for diagnostics and plots.
+
+The contamination model and its constants come from the "NIRDA trace contamination
 vs. spacecraft roll" notebook (nirda_trace_roll_safety_v2, 2026-10), whose
 on-orbit check against a V1298 Tau frame fixed the roll mapping and the
 line-spread function. Angles are plain degrees and detector positions are
@@ -38,6 +43,7 @@ __all__ = [
     "roi_window",
     "contamination_vs_roll",
     "robust_contamination",
+    "keepout",
     "render_roi",
     "plot_trace",
 ]
@@ -94,6 +100,31 @@ LSF_WING_HWHM = 1.0
 # sampled every ROLL_UNCERTAINTY_STEP (deg).
 ROLL_UNCERTAINTY = 1.0
 ROLL_UNCERTAINTY_STEP = 0.1
+
+# =====================================================================================
+# Keep-out (data reduction team, measured on HD 209458, 2026-08-19)
+# =====================================================================================
+# Center-to-center offsets between the target and a neighbor on the detector
+# after the roll, in pixels. Only neighbors at most KEEPOUT_MAX_DELTA_J mag
+# fainter than the target in J, and within KEEPOUT_ROWS along the dispersion,
+# count. A counted neighbor fails the roll when it is closer across the
+# dispersion than:
+#   KEEPOUT_COLUMNS_FAINT for neighbors KEEPOUT_NEAR_DELTA_J mag fainter or more;
+#   KEEPOUT_COLUMNS_NEAR for neighbors up to KEEPOUT_NEAR_DELTA_J mag fainter;
+#   the ROI's column edge for neighbors brighter than the target, which must
+#   stay out of the read-out window entirely.
+KEEPOUT_MAX_DELTA_J = 7.5  # mag; 0.1% of the neighbor's light on the trace
+KEEPOUT_ROWS = 220.0
+KEEPOUT_NEAR_DELTA_J = 2.0  # mag
+KEEPOUT_COLUMNS_FAINT = 15.0
+KEEPOUT_COLUMNS_NEAR = 20.0
+# A neighbor's score rises from 0 at its limit to 1 this many pixels beyond
+# it: KEEPOUT_RAMP for fainter neighbors, KEEPOUT_BRIGHT_RAMP (the wings of a
+# brighter neighbor's trace) beyond the ROI edge.
+KEEPOUT_RAMP = 10.0
+KEEPOUT_BRIGHT_RAMP = 5.0
+# Rolls per pass in keepout (~2 MB per work array with 100 neighbors)
+_KEEPOUT_CHUNK = 64
 
 # Standard normal CDF tabulated once: numpy has no erf, and interpolating this
 # 0.005-sigma grid is accurate to ~1e-6, far below any contamination tolerance.
@@ -332,17 +363,105 @@ def robust_contamination(roll_degs, field: dict, roi_x: int, roi_y: int):
     np.ndarray
         (n_roll,) worst contamination over the uncertainty window.
     """
-    offsets = np.arange(
-        -ROLL_UNCERTAINTY,
-        ROLL_UNCERTAINTY + ROLL_UNCERTAINTY_STEP / 2,
-        ROLL_UNCERTAINTY_STEP,
-    )
+    offsets = _uncertainty_offsets()
     rolls = np.atleast_1d(np.asarray(roll_degs, dtype=float))[:, np.newaxis] + offsets
     return (
         contamination_vs_roll(rolls.ravel(), field, roi_x, roi_y)
         .reshape(rolls.shape)
         .max(axis=1)
     )
+
+
+def _uncertainty_offsets():
+    """Roll offsets sampling +-ROLL_UNCERTAINTY, in degrees."""
+    return np.arange(
+        -ROLL_UNCERTAINTY,
+        ROLL_UNCERTAINTY + ROLL_UNCERTAINTY_STEP / 2,
+        ROLL_UNCERTAINTY_STEP,
+    )
+
+
+def keepout(roll_degs, field: dict, roi_x: int, roi_y: int):
+    """Trace keep-out score and margin of each roll, worst over its uncertainty.
+
+    Each counted neighbor (see the keep-out constants) has a margin, its
+    distance across the dispersion beyond its limit in pixels, negative inside
+    the keep-out, and a score rising from 0 at the limit to 1 one ramp beyond
+    it. A roll's score is the product of its neighbors' scores, so every
+    nearby trace lowers it. Both are taken at the worst roll within
+    +-``ROLL_UNCERTAINTY`` of the candidate.
+
+    Parameters
+    ----------
+    roll_degs : array_like
+        Candidate rolls in degrees.
+    field : dict
+        Neighbors from ``star_field.query_field`` (``xi``, ``eta``,
+        ``flux_ratio``). Each entry is judged as a star.
+    roi_x, roi_y : int
+        NIRDA ROI size; the pivot sits at ``pivot_in_roi`` inside it.
+
+    Returns
+    -------
+    score : np.ndarray
+        (n_roll,) in [0, 1]; 1 with no counted neighbor near.
+    margin : np.ndarray
+        (n_roll,) smallest margin of any counted neighbor in pixels; the
+        roll passes where it is at least 0. Inf when no counted neighbor
+        comes near enough to lower the score at any roll.
+    """
+    rolls = np.atleast_1d(np.asarray(roll_degs, dtype=float))
+    flux_ratio = np.asarray(field["flux_ratio"], dtype=float)
+    with np.errstate(divide="ignore"):
+        delta_j = -2.5 * np.log10(flux_ratio)
+    _, pivot_col = pivot_in_roi(roi_x, roi_y)
+    # Pixel edges of the ROI's columns, relative to the pivot
+    roi_left, roi_right = -pivot_col - 0.5, roi_x - pivot_col - 0.5
+    brighter = delta_j < 0
+    # Beyond this separation a neighbor is either too far along the
+    # dispersion to count or past its ramp, at any roll
+    reach = np.where(
+        brighter,
+        max(-roi_left, roi_right) + KEEPOUT_BRIGHT_RAMP,
+        np.where(
+            delta_j < KEEPOUT_NEAR_DELTA_J,
+            KEEPOUT_COLUMNS_NEAR,
+            KEEPOUT_COLUMNS_FAINT,
+        )
+        + KEEPOUT_RAMP,
+    )
+    xi = np.asarray(field["xi"], dtype=float)
+    eta = np.asarray(field["eta"], dtype=float)
+    separation = np.hypot(xi, eta) / NIRDA_PIXEL_SCALE
+    near = (delta_j <= KEEPOUT_MAX_DELTA_J) & (
+        separation < np.hypot(KEEPOUT_ROWS, reach)
+    )
+    score = np.ones(rolls.size)
+    margin = np.full(rolls.size, np.inf)
+    if not near.any():
+        return score, margin
+
+    xi, eta, delta_j, brighter = xi[near], eta[near], delta_j[near], brighter[near]
+    limit = np.where(
+        delta_j < KEEPOUT_NEAR_DELTA_J, KEEPOUT_COLUMNS_NEAR, KEEPOUT_COLUMNS_FAINT
+    )
+    ramp = np.where(brighter, KEEPOUT_BRIGHT_RAMP, KEEPOUT_RAMP)
+    offsets = _uncertainty_offsets()
+    for start in range(0, rolls.size, _KEEPOUT_CHUNK):
+        part = slice(start, start + _KEEPOUT_CHUNK)
+        # (n_part, n_offsets, n_neighbors)
+        trace_pa = trace_position_angle(rolls[part, np.newaxis] + offsets)
+        row, col = detector_offsets(xi, eta, trace_pa[..., np.newaxis])
+        star_margin = np.where(
+            brighter,
+            np.maximum(roi_left - col, col - roi_right),
+            np.abs(col) - limit,
+        )
+        star_margin = np.where(np.abs(row) < KEEPOUT_ROWS, star_margin, np.inf)
+        star_score = np.clip(star_margin / ramp, 0.0, 1.0)
+        score[part] = star_score.prod(axis=2).min(axis=1)
+        margin[part] = star_margin.min(axis=(1, 2))
+    return score, margin
 
 
 def render_roi(field: dict, roll_deg: float, roi_x: int, roi_y: int):
@@ -421,8 +540,9 @@ def plot_trace(
     """Plot the simulated NIRDA ROI at one roll, with the extraction aperture.
 
     The image is from ``render_roi`` on a log stretch; the dashed box is the
-    extraction aperture and the title gives the roll and its robust
-    worst-channel contamination (``robust_contamination``). Each neighbor
+    extraction aperture and the title gives the roll, its robust
+    worst-channel contamination (``robust_contamination``) and its keep-out
+    score (``keepout``). Each neighbor
     trace inside the ROI is labeled, written along the trace at the middle of
     its visible part: with the field's ``label`` entry when it has a
     ``label`` array (empty strings are left unlabeled, e.g. the samples of an
@@ -440,7 +560,7 @@ def plot_trace(
     ax : matplotlib.axes.Axes, optional
         Axes to draw on; a new figure is made when omitted.
     title : str, optional
-        Text placed before the roll and contamination in the title.
+        Text placed before the roll, contamination and score in the title.
     label_neighbors : bool, optional
         Label the neighbor traces in the ROI (default True).
 
@@ -466,6 +586,7 @@ def plot_trace(
 
     image = render_roi(field, roll_deg, roi_x, roi_y)
     contamination = float(robust_contamination([roll_deg], field, roi_x, roi_y)[0])
+    score = float(keepout([roll_deg], field, roi_x, roi_y)[0][0])
     if ax is None:
         _, ax = plt.subplots(figsize=(3.0, 7.0))
     ax.imshow(
@@ -518,7 +639,10 @@ def plot_trace(
                 path_effects=outline,
             )
     prefix = f"{title}\n" if title else ""
-    ax.set_title(f"{prefix}roll {roll_deg:.1f}°, c = {contamination:.1e}", fontsize=9)
+    ax.set_title(
+        f"{prefix}roll {roll_deg:.1f}°, c = {contamination:.1e}, keep-out {score:.2f}",
+        fontsize=9,
+    )
     ax.set_xlabel("column")
     ax.set_ylabel("row (dispersion, blue up)")
     return ax

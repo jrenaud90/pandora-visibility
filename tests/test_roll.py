@@ -113,13 +113,13 @@ def test_get_roll_table_contents_and_pruning(monkeypatch):
     measured on the trace, and pruning does not change the pick."""
     vis = Visibility(LINE1, LINE2, radiator_sun_min=60 * u.deg)
     measured = []
-    real = roll.trace.robust_contamination
+    real = roll.trace.keepout
 
     def counting(roll_degs, *args):
         measured.append(len(roll_degs))
         return real(roll_degs, *args)
 
-    monkeypatch.setattr(roll.trace, "robust_contamination", counting)
+    monkeypatch.setattr(roll.trace, "keepout", counting)
     kwargs = dict(roll_step=10 * u.deg, min_power_frac=0.8)
     table = vis.get_roll_table(TARGET, TIMES, **kwargs)
     names = [criterion.name for criterion in table.criteria]

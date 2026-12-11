@@ -1,6 +1,6 @@
 """
-Tests for the NIRDA trace contamination model (trace.py) and its star field
-(star_field.py).
+Tests for the NIRDA trace keep-out and contamination model (trace.py) and its
+star field (star_field.py).
 
 Everything here runs without the gaiaoffline database except
 ``test_real_database_hd189733``, which is skipped when it is not installed.
@@ -375,6 +375,86 @@ class TestContamination:
         assert trace.contamination_vs_roll([_NORTH_ROLL], field, 80, 60)[0] == 0.0
 
 
+def _across(columns, flux_ratio, rows=0.0):
+    """Neighbors ``columns`` across and ``rows`` along the dispersion at
+    _NORTH_ROLL, in pixels."""
+    columns, rows = np.broadcast_arrays(
+        np.atleast_1d(np.asarray(columns, dtype=float)), rows
+    )
+    return _field(
+        columns * trace.NIRDA_PIXEL_SCALE, rows * trace.NIRDA_PIXEL_SCALE, flux_ratio
+    )
+
+
+def _keepout(field):
+    score, margin = trace.keepout([_NORTH_ROLL], field, 80, 256)
+    return float(score[0]), float(margin[0])
+
+
+class TestKeepout:
+    """The data reduction team's keep-out rule, at the flight ROI.
+
+    At _NORTH_ROLL columns run east and rows north; a +-1 deg roll error
+    barely moves a neighbor on the row of the target, so its margins are
+    close to the nominal ones.
+    """
+
+    faint = 10 ** (-0.4 * 4.0)  # 4 mag fainter
+    near = 10 ** (-0.4 * 1.0)  # 1 mag fainter
+    bright = 2.0  # brighter than the target
+
+    def test_faint_neighbor_limits_and_ramp(self):
+        assert _keepout(_across(14.0, self.faint))[1] < 0
+        score, margin = _keepout(_across(20.0, self.faint))
+        assert score == pytest.approx(0.5, abs=1e-3)
+        assert margin == pytest.approx(5.0, abs=1e-2)
+        assert _keepout(_across(-30.0, self.faint))[0] == 1.0
+
+    def test_near_equal_neighbor_needs_more_room(self):
+        assert _keepout(_across(18.0, self.near))[1] < 0
+        assert _keepout(_across(25.0, self.near))[0] == pytest.approx(0.5, abs=1e-3)
+
+    def test_brighter_neighbor_must_leave_the_roi(self):
+        """The flight pivot is column 39 of 80: pixel edges -39.5 and +40.5."""
+        assert _keepout(_across(35.0, self.bright))[1] < 0
+        assert _keepout(_across(-38.0, self.bright))[1] < 0
+        for column in (43.0, -42.0):
+            score, margin = _keepout(_across(column, self.bright))
+            assert margin == pytest.approx(2.5, abs=1e-2)
+            assert score == pytest.approx(0.5, abs=1e-2)
+
+    def test_uncounted_neighbors(self):
+        """Too faint, or too far along the dispersion, never matters."""
+        too_faint = 10 ** (-0.4 * 8.0)
+        assert _keepout(_across(0.0, too_faint)) == (1.0, np.inf)
+        assert _keepout(_across(0.0, 1.0, rows=230.0)) == (1.0, np.inf)
+        assert _keepout(_across(0.0, 1.0, rows=210.0))[1] < 0
+        assert _keepout(_field([], [], [])) == (1.0, np.inf)
+
+    def test_scores_multiply(self):
+        score, _ = _keepout(_across([20.0, -20.0], [self.faint, self.faint]))
+        assert score == pytest.approx(0.25, abs=1e-3)
+
+    def test_worst_case_over_roll_uncertainty(self):
+        """100 rows along, a 1 deg roll error swings a neighbor 1.7 columns."""
+        _, margin = _keepout(_across(16.0, self.faint, rows=100.0))
+        expected = 16.0 * np.cos(np.deg2rad(1.0)) - 100.0 * np.sin(np.deg2rad(1.0))
+        assert margin == pytest.approx(expected - 15.0, abs=1e-6)
+
+    def test_chunks_match_one_pass(self, monkeypatch):
+        rng = np.random.default_rng(5)
+        field = _field(
+            rng.uniform(-250, 250, 40),
+            rng.uniform(-250, 250, 40),
+            10 ** rng.uniform(-3.5, 0.5, 40),
+        )
+        rolls = np.arange(0.0, 360.0, 1.0)
+        whole = trace.keepout(rolls, field, 80, 256)
+        monkeypatch.setattr(trace, "_KEEPOUT_CHUNK", 7)
+        for chunked, one_pass in zip(trace.keepout(rolls, field, 80, 256), whole):
+            np.testing.assert_array_equal(chunked, one_pass)
+
+
 class TestRendering:
     """ROI image and plot helper."""
 
@@ -453,14 +533,16 @@ class TestRollSearchWithTrace:
         np.testing.assert_array_equal(on["roll_deg"], off["roll_deg"])
         np.testing.assert_array_equal(on["visible"], off["visible"])
         np.testing.assert_array_equal(on["trace_contamination"], 0.0)
+        np.testing.assert_array_equal(on["trace_score"], 1.0)
         assert np.all(on["trace_ok"])
-        assert np.all(np.isnan(off["trace_contamination"]))
-        assert np.all(np.isnan(off["trace_min_roll_deg"]))
+        assert np.all(np.isnan(off["trace_score"]))
+        assert np.all(np.isnan(off["trace_best_roll_deg"]))
 
-    def test_contaminated_default_steps_to_best_clean_roll(
+    def test_neighbor_in_keepout_steps_to_a_clean_roll(
         self, monkeypatch, target_coord, times
     ):
-        """The held roll is the best-observing roll whose trace is clean."""
+        """A neighbor on the trace at the default roll moves the held roll to
+        a clean one observing as much, within the duration tolerance."""
         vis = Visibility(_LINE1, _LINE2)
         default = vis.get_visibility(target_coord, times, optimize_roll=True)
         default_roll = float(default["roll_deg"][0])
@@ -471,17 +553,18 @@ class TestRollSearchWithTrace:
         chosen = float(result["roll_deg"][0])
         assert chosen != default_roll
         assert np.all(result["trace_ok"])
-        assert result["trace_contamination"][0] <= vis.trace_contamination_tol
+        assert result["trace_score"][0] > 0
         assert result["n_visible"] <= default["n_visible"]
 
-        # No clean roll of the sweep observes more timesteps than the held one
         rolls = np.arange(0.0, 360.0, 2.0)
-        clean = trace.robust_contamination(rolls, field, 80, 256) <= 1e-3
+        clean = trace.keepout(rolls, field, 80, 256)[1] >= 0
+        assert not clean[np.argmin(np.abs((rolls - default_roll + 180) % 360 - 180))]
         counts = [
             vis.get_visibility(target_coord, times, roll=roll * u.deg)["n_visible"]
             for roll in rolls[clean]
         ]
-        assert result["n_visible"] == max(counts)
+        tolerance = vis.roll_duration_tolerance
+        assert result["n_visible"] >= (1 - tolerance) * max(counts)
 
     def test_no_clean_roll_means_not_visible(self, monkeypatch, target_coord, times):
         """A neighbor on top of the target spoils every roll."""
@@ -494,7 +577,7 @@ class TestRollSearchWithTrace:
         assert not np.any(result["visible"])
         assert not np.any(result["trace_ok"])
         np.testing.assert_array_equal(result["roll_deg"], default["roll_deg"])
-        assert np.all(result["trace_min_contamination"] > vis.trace_contamination_tol)
+        assert np.all(result["trace_best_score"] == 0.0)
         assert np.all(np.isnan(result["solar_power_frac"]))
 
     def test_target_without_gaia_star_skips_check(
@@ -510,6 +593,7 @@ class TestRollSearchWithTrace:
         )
         np.testing.assert_array_equal(result["visible"], off["visible"])
         assert np.all(np.isnan(result["trace_contamination"]))
+        assert np.all(np.isnan(result["trace_score"]))
         assert np.all(result["trace_ok"])
 
     def test_trace_off_never_queries(self, monkeypatch, target_coord, times):
@@ -545,17 +629,18 @@ class TestRollSearchWithTrace:
             [target_coord, other], times[:50], optimize_roll=True
         )
         for key in (
-            "trace_contamination",
+            "trace_score",
             "trace_ok",
-            "trace_min_contamination",
-            "trace_min_roll_deg",
+            "trace_contamination",
+            "trace_best_score",
+            "trace_best_roll_deg",
         ):
             assert result[key].shape == (2, 50), key
 
     def test_kwarg_validation(self):
-        """A non-positive tolerance or ROI size is rejected."""
-        with pytest.raises(ValueError, match="trace_contamination_tol"):
-            Visibility(_LINE1, _LINE2, trace_contamination_tol=0.0)
+        """A non-positive ROI size is rejected; the old tolerance warns."""
+        with pytest.warns(UserWarning, match="trace_contamination_tol"):
+            Visibility(_LINE1, _LINE2, trace_contamination_tol=1e-3)
         with pytest.raises(ValueError, match="positive"):
             Visibility(_LINE1, _LINE2, nirda_roi_y=0)
         vis = Visibility(_LINE1, _LINE2, nirda_roi_x=64, nirda_roi_y=200)

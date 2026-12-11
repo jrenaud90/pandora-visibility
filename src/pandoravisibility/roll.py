@@ -126,7 +126,7 @@ class _Sweep:
 
     Holds what the measure functions share: the payload axes of every roll,
     the precomputed samples, and per-roll arrays the result reports (solar
-    power, tracker verdicts, trace contamination), filled as criteria run.
+    power and tracker verdicts), filled as criteria run.
     """
 
     def __init__(
@@ -269,16 +269,14 @@ def _sweep_tracker(
 
 
 def _measure_trace(sweep, rows):
-    """NIRDA trace contamination of each roll against ``trace_contamination_tol``.
-
-    Pass/fail only for now: a passing roll scores 1.
-    """
+    """NIRDA trace keep-out (``trace.keepout``): fails with a neighbor inside
+    its keep-out at any roll within the roll uncertainty. The metric is the
+    smallest margin to a keep-out, in pixels."""
     vis = sweep.visibility
-    contamination = trace.robust_contamination(
+    score, margin = trace.keepout(
         sweep.roll_degs[rows], sweep.trace_field, vis.nirda_roi_x, vis.nirda_roi_y
     )
-    passed = contamination <= vis.trace_contamination_tol
-    return contamination, passed, passed.astype(float)
+    return margin, margin >= 0, score
 
 
 def _measure_radiator(sweep, rows):
@@ -576,13 +574,16 @@ def best_roll(
             roll, in degrees.
         roll_score : float, composite score at that roll averaged over its
             visible samples (NaN with none visible).
+        trace_score : float, trace keep-out score at that roll (NaN
+            without a trace check).
+        trace_ok : bool, whether that roll passes the trace keep-out (True
+            without a trace check).
         trace_contamination : float, robust trace contamination at that
-            roll (NaN without a trace check).
-        trace_ok : bool, whether that roll passes the trace check (True
-            without one).
-        trace_min_contamination, trace_min_roll_deg : float, the lowest
-            contamination over the rolls the trace was measured at, and its
-            roll in [-180, 180] (NaN without a trace check).
+            roll (``trace.robust_contamination``), for diagnostics only
+            (NaN without a trace check).
+        trace_best_score, trace_best_roll_deg : float, the best trace score
+            over the rolls the trace was measured at, and its roll in
+            [-180, 180] (NaN without a trace check).
     """
     inputs = dict(
         target_b=target_b,
@@ -620,16 +621,24 @@ def best_roll(
             visibility, target_unit, pre, table.roll_degs[[best]], None, None
         )
         radiator_angle = np.rad2deg(np.arccos(sweep.sun_cosine(sweep.x_payload)))[0]
-    if "trace" in table.metric:
-        contamination = table.metric["trace"]
-        trace_contamination = float(contamination[best])
+    if "trace" in table.score:
+        trace_scores = table.score["trace"]
+        trace_score = float(trace_scores[best])
         trace_ok = bool(table.passed["trace"][best])
-        least = int(np.nanargmin(contamination))
-        trace_min = float(contamination[least])
-        trace_min_roll = float((table.roll_degs[least] + 180) % 360 - 180)
+        trace_contamination = float(
+            trace.robust_contamination(
+                table.roll_degs[[best]],
+                trace_field,
+                visibility.nirda_roi_x,
+                visibility.nirda_roi_y,
+            )[0]
+        )
+        top = int(np.nanargmax(trace_scores))
+        trace_best = float(trace_scores[top])
+        trace_best_roll = float((table.roll_degs[top] + 180) % 360 - 180)
     else:
         trace_ok = True
-        trace_contamination = trace_min = trace_min_roll = np.nan
+        trace_score = trace_contamination = trace_best = trace_best_roll = np.nan
     passing = sum(
         table.tracker_ok[tracker - 1][best].astype(int)
         for tracker in visibility._trackers_with_checks()
@@ -643,8 +652,9 @@ def best_roll(
         "solar_power_frac": np.where(visible, table.solar[best], np.nan),
         "radiator_sun_angle": radiator_angle,
         "roll_score": roll_score,
-        "trace_contamination": trace_contamination,
+        "trace_score": trace_score,
         "trace_ok": trace_ok,
-        "trace_min_contamination": trace_min,
-        "trace_min_roll_deg": trace_min_roll,
+        "trace_contamination": trace_contamination,
+        "trace_best_score": trace_best,
+        "trace_best_roll_deg": trace_best_roll,
     }
