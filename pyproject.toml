@@ -1,6 +1,6 @@
 [project]
 name = "pandoravisibility"
-version = "2.1.0"
+version = "2.2.0"
 description = "A tool for calculating the visibility of targets from Pandora"
 readme = "README.md"
 license = "BSD-3-Clause"
